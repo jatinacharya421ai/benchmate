@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BenchMate</title>
+<meta name="description" content="Ask a motor testbench what would happen. BenchMate runs the test in simulation and explains the result with evidence.">
+<style>
+:root { color-scheme:dark; --bg:#1a201e; --surface:#242c29; --ink:#f0f0e2; --muted:#b1bcb4; --accent:#a9cfe0; --on:#16201c; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.55 'Hanken Grotesk', system-ui, sans-serif; min-height:100dvh; display:flex; flex-direction:column; }
+header, main, form, footer { width:100%; max-width:780px; margin:0 auto; padding-inline:20px; }
+header { padding-top:24px; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:4px 20px; }
+h1 { margin:0; font-size:1.4rem; font-weight:500; letter-spacing:-.02em; }
+p { margin:0; } .muted { color:var(--muted); } .small { font-size:.875rem; }
+main { flex:1; padding-block:20px; display:grid; gap:20px; align-content:start; }
+.me { justify-self:end; max-width:85%; background:var(--accent); color:var(--on); padding:8px 14px; border-radius:14px 14px 3px 14px; overflow-wrap:anywhere; }
+.bot { background:var(--surface); border-radius:6px; padding:16px 18px; display:grid; gap:12px; overflow-wrap:anywhere; }
+.answer { white-space:pre-wrap; }
+.cite { color:var(--accent); font-size:.8rem; white-space:nowrap; }
+.cite.doc { white-space:normal; }
+canvas { width:100%; height:170px; display:block; }
+.key i { display:inline-block; width:16px; height:3px; vertical-align:middle; margin:0 6px 0 0; } .key span { margin-right:16px; }
+.ideas { display:flex; flex-wrap:wrap; gap:8px; }
+button { font:inherit; color:inherit; background:var(--surface); border:0; border-radius:6px; min-height:44px; padding:6px 14px; cursor:pointer; text-align:left; }
+button:hover { outline:1px solid var(--muted); } :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+form { position:sticky; bottom:0; background:var(--bg); padding-block:12px; display:flex; gap:8px; }
+input { flex:1; min-width:0; font:inherit; color:inherit; background:var(--surface); border:1px solid #56625c; border-radius:6px; padding:0 14px; min-height:48px; }
+form button { background:var(--accent); color:var(--on); font-weight:500; } button:disabled { opacity:.5; cursor:default; }
+footer { padding-bottom:16px; }
+</style>
+</head>
+<body>
+<header><h1>BenchMate</h1><p class="small muted" id="mode"></p></header>
+<main id="chat" aria-live="polite">
+  <p class="muted" id="intro">Ask what a motor testbench would do. BenchMate runs the test on a simulation of SENTINEL and shows the evidence.</p>
+  <div class="ideas" id="ideas"></div>
+</main>
+<form id="form"><input id="q" maxlength="500" autocomplete="off" aria-label="Your question" placeholder="What happens if…"><button id="send">Ask</button></form>
+<footer class="small muted">All results are simulated. Not for real safety decisions.</footer>
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const IDEAS = ['What happens if the heartbeat is lost at 80%?', 'Simulate an emergency stop at full throttle', 'What if there is a brief I²C glitch?', 'Why did the last run slow down?', 'How is the health score calculated?'];
+const AGENTS = { tester: 'Tester', analyst: 'Analyst', guide: 'Guide' };
+const TOOLS = { run_test: 'ran a test', read_run: 'read the run', explain_code: 'looked up a fault code', search_docs: 'searched the notes' };
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text) e.textContent = text; return e; };
+
+for (const t of IDEAS) { const b = el('button', 'small', t); b.type = 'button'; b.onclick = () => ask(t); $('ideas').append(b); }
+fetch('api/status').then((r) => r.json()).then((s) => ($('mode').textContent = s.model ? `Answers by ${s.model}` : 'Answers by fixed rules, no language model'));
+$('form').onsubmit = (e) => { e.preventDefault(); const t = $('q').value.trim(); if (t) { $('q').value = ''; ask(t); } };
+
+let busy = false, lastRun = null;
+async function ask(text) {
+  if (busy) return;
+  busy = $('send').disabled = true;
+  const box = el('div', 'bot'), trace = el('p', 'small muted', 'Thinking');
+  box.append(trace);
+  $('chat').append(el('p', 'me', text), box);
+  const steps = [];
+  let runId;
+  try {
+    const r = await fetch('api/ask', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text, last_run: lastRun }) });
+    if (!r.ok) throw new Error((await r.json()).detail || 'Something went wrong.');
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += value;
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
+      for (const e of lines.map((l) => JSON.parse(l))) {
+        if (e.type === 'route') steps.push(`${AGENTS[e.agent]} agent, picked by ${e.by}`);
+        if (e.type === 'tool') { if (TOOLS[e.name] !== steps.at(-1)) steps.push(TOOLS[e.name]); runId = e.run_id ?? runId; }
+        if (e.type === 'note') box.append(el('p', 'small muted', e.text));
+        if (e.type === 'answer') box.append(answer(e.text));
+        trace.textContent = steps.join(' → ');
+      }
+    }
+    if (runId) { lastRun = runId; await chart(box, runId); }
+  } catch (err) {
+    box.append(el('p', '', typeof err.message === 'string' ? err.message : 'Something went wrong.'));
+  }
+  busy = $('send').disabled = false;
+  box.previousSibling.scrollIntoView({ block: 'start', behavior: 'smooth' });
+}
+
+function answer(text) { // built from text nodes, so a reply can never inject markup
+  const p = el('p', 'answer');
+  for (const part of text.split(/(\[(?:run \d+ @ [\d.]+s|[a-z]+: [^\]]+)\])/)) {
+    p.append(part.startsWith('[') ? el('span', part.startsWith('[run') ? 'cite' : 'cite doc', part) : part);
+  }
+  return p;
+}
+
+async function chart(box, id) {
+  const rows = await (await fetch(`api/runs/${id}`)).json();
+  const c = el('canvas'), key = el('p', 'small muted key');
+  c.setAttribute('role', 'img');
+  c.setAttribute('aria-label', `Run ${id}: requested and allowed command over time`);
+  for (const [colour, name] of [['#b1bcb4', 'Requested %'], ['#a9cfe0', 'Allowed %']]) { const s = el('span', '', name), i = el('i'); i.style.background = colour; s.prepend(i); key.append(s); }
+  box.append(c, key);
+  const draw = () => {
+    const d = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight, g = c.getContext('2d'), end = rows.at(-1).t;
+    c.width = w * d; c.height = h * d; g.scale(d, d);
+    const x = (t) => 34 + (t / end) * (w - 40), y = (v) => h - 22 - (v / 100) * (h - 34);
+    g.fillStyle = '#b1bcb4'; g.font = '12px system-ui';
+    for (const v of [0, 30, 100]) { g.strokeStyle = '#3a4541'; g.beginPath(); g.moveTo(34, y(v)); g.lineTo(w, y(v)); g.stroke(); g.fillText(v, 4, y(v) + 4); }
+    for (const t of [0, 5, 10, 15]) if (t < end - 1) g.fillText(`${t} s`, x(t), h - 4);
+    for (const [k, colour] of [['request', '#b1bcb4'], ['act', '#a9cfe0']]) { g.beginPath(); g.strokeStyle = colour; g.lineWidth = 2; rows.forEach((r, i) => (i ? g.lineTo(x(r.t), y(r[k])) : g.moveTo(x(r.t), y(r[k])))); g.stroke(); g.lineWidth = 1; }
+  };
+  draw();
+  new ResizeObserver(draw).observe(c);
+}
+</script>
+</body>
+</html>
